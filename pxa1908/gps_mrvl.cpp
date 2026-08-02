@@ -34,7 +34,7 @@ const GpsInterface* gps_get_gps_interface(struct gps_device_t* dev)
     {
         ALOGI("Using 32bits GPS lib");
         ALOGI("full_path of gps lib is : %s", GPS_LIB_PATH);
-        libagps_hal = dlopen(GPS_LIB_PATH, RTLD_LOCAL);
+        libagps_hal = dlopen(GPS_LIB_PATH, RTLD_NOW | RTLD_LOCAL);
         if( libagps_hal == NULL )
         {
             ALOGE("dlopen failed: %s", dlerror());
