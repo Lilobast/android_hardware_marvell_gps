@@ -21,12 +21,31 @@
 #include <stdlib.h>
 #include <string.h>
 #include <dlfcn.h>
+#include <stddef.h>
 
 #define GPS_LIB_PATH "/system/lib/libagps_hal.so"
 
 static void* libagps_hal = NULL;
 static GpsInterface* gpsInterface = NULL;
 static GpsInterface* (*gps_get_hardware_interface)();
+
+
+// Size of GpsCallbacks in Lollipop (before set_system_info_cb / gnss_sv_status_cb).
+#define L_GPS_CALLBACKS_SIZE offsetof(GpsCallbacks, set_system_info_cb)
+
+static GpsInterface wrappedInterface;
+static GpsCallbacks legacyCallbacks;
+static int (*stock_init)(GpsCallbacks* callbacks);
+
+static int wrapper_init(GpsCallbacks* callbacks)
+{
+    memset(&legacyCallbacks, 0, sizeof(legacyCallbacks));
+    memcpy(&legacyCallbacks, callbacks, L_GPS_CALLBACKS_SIZE);
+    legacyCallbacks.size = L_GPS_CALLBACKS_SIZE;
+    int ret = stock_init(&legacyCallbacks);
+    ALOGI("init with legacy GpsCallbacks (%zu bytes) -> %d", (size_t)L_GPS_CALLBACKS_SIZE, ret);
+    return ret;
+}
 
 const GpsInterface* gps_get_gps_interface(struct gps_device_t* dev)
 {
@@ -52,6 +71,11 @@ const GpsInterface* gps_get_gps_interface(struct gps_device_t* dev)
             if( gpsInterface != NULL )
             {
                 ALOGI("GPS hardware found on this device");
+                // Hand out a copy whose init() adapts the callback struct for the L HAL.
+                wrappedInterface = *gpsInterface;
+                stock_init = gpsInterface->init;
+                wrappedInterface.init = wrapper_init;
+                gpsInterface = &wrappedInterface;
             }
             else
             {
