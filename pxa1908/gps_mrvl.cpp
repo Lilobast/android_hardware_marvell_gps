@@ -22,6 +22,10 @@
 #include <string.h>
 #include <dlfcn.h>
 #include <stddef.h>
+#include <stdint.h>
+#include <link.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 #define GPS_LIB_PATH "/system/lib/libagps_hal.so"
 
@@ -47,6 +51,95 @@ static int wrapper_init(GpsCallbacks* callbacks)
     return ret;
 }
 
+
+/*
+ * libagps_hal's postCorrIntCohAccS (ARM NEON, acc[i] += in[i] on int16 lanes) is software-pipelined:
+ * it loads the next 32 bytes of both buffers before testing the loop counter, so it always reads
+ * 32 bytes past their ends. When a buffer ends exactly at the end of a malloc chunk the read hits an
+ * unmapped page and system_server dies (thread ACQ_POST, pc libagps_hal+0x372634).
+ * The function is only called through the PLT, so point its GOT slot at a bounded C version.
+ */
+static void safe_postCorrIntCohAccS(int16_t* acc, const int16_t* in, int words)
+{
+    // words = count of 32-bit words (2 x int16 each); the NEON loop handles 8 words per step.
+    for (int i = 0; i < words * 2; i++)
+        acc[i] = (int16_t)(acc[i] + in[i]);
+}
+
+struct got_hook {
+    const char* lib;
+    const char* sym;
+    void* repl;
+    int done;
+};
+
+static int got_hook_cb(struct dl_phdr_info* info, size_t, void* data)
+{
+    struct got_hook* h = (struct got_hook*)data;
+    if (info->dlpi_name == NULL || strstr(info->dlpi_name, h->lib) == NULL)
+        return 0;
+
+    ElfW(Addr) base = info->dlpi_addr;
+    const ElfW(Dyn)* dyn = NULL;
+    ElfW(Addr) relro_start = 0, relro_end = 0;
+    for (int i = 0; i < info->dlpi_phnum; i++) {
+        const ElfW(Phdr)* ph = &info->dlpi_phdr[i];
+        if (ph->p_type == PT_DYNAMIC)
+            dyn = (const ElfW(Dyn)*)(base + ph->p_vaddr);
+        else if (ph->p_type == PT_GNU_RELRO) {
+            relro_start = base + ph->p_vaddr;
+            relro_end = relro_start + ph->p_memsz;
+        }
+    }
+    if (dyn == NULL)
+        return 1;
+
+    const ElfW(Sym)* symtab = NULL;
+    const char* strtab = NULL;
+    const ElfW(Rel)* jmprel = NULL;
+    size_t jmprel_size = 0;
+    for (; dyn->d_tag != DT_NULL; dyn++) {
+        switch (dyn->d_tag) {
+        case DT_SYMTAB:   symtab = (const ElfW(Sym)*)(base + dyn->d_un.d_ptr); break;
+        case DT_STRTAB:   strtab = (const char*)(base + dyn->d_un.d_ptr); break;
+        case DT_JMPREL:   jmprel = (const ElfW(Rel)*)(base + dyn->d_un.d_ptr); break;
+        case DT_PLTRELSZ: jmprel_size = dyn->d_un.d_val; break;
+        }
+    }
+    if (symtab == NULL || strtab == NULL || jmprel == NULL)
+        return 1;
+
+    long page = sysconf(_SC_PAGESIZE);
+    for (size_t i = 0; i < jmprel_size / sizeof(ElfW(Rel)); i++) {
+        const char* name = strtab + symtab[ELF32_R_SYM(jmprel[i].r_info)].st_name;
+        if (strcmp(name, h->sym) != 0)
+            continue;
+        void** slot = (void**)(base + jmprel[i].r_offset);
+        void* pg = (void*)((ElfW(Addr))slot & ~(page - 1));
+        bool in_relro = (ElfW(Addr))slot >= relro_start && (ElfW(Addr))slot < relro_end;
+        if (in_relro && mprotect(pg, page, PROT_READ | PROT_WRITE) != 0) {
+            ALOGE("hook %s: mprotect rw failed", h->sym);
+            return 1;
+        }
+        *slot = h->repl;
+        if (in_relro)
+            mprotect(pg, page, PROT_READ);
+        h->done = 1;
+        ALOGI("hook %s: GOT slot %p -> %p", h->sym, slot, h->repl);
+        return 1;
+    }
+    ALOGE("hook %s: no PLT relocation found", h->sym);
+    return 1;
+}
+
+static void hook_vendor_bugs()
+{
+    struct got_hook h = { "libagps_hal.so", "postCorrIntCohAccS", (void*)safe_postCorrIntCohAccS, 0 };
+    dl_iterate_phdr(got_hook_cb, &h);
+    if (!h.done)
+        ALOGE("postCorrIntCohAccS not hooked: GPS may crash system_server");
+}
+
 const GpsInterface* gps_get_gps_interface(struct gps_device_t* dev)
 {
     if( gpsInterface == NULL )
@@ -59,6 +152,7 @@ const GpsInterface* gps_get_gps_interface(struct gps_device_t* dev)
             ALOGE("dlopen failed: %s", dlerror());
             return NULL;
         }
+        hook_vendor_bugs();
         gps_get_hardware_interface = (GpsInterface* (*)())dlsym(libagps_hal, "gps_get_hardware_interface");
         if( gps_get_hardware_interface == NULL )
         {
