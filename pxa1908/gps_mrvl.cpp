@@ -26,6 +26,7 @@
 #include <link.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#include <time.h>
 
 #define GPS_LIB_PATH "/system/lib/libagps_hal.so"
 
@@ -132,12 +133,68 @@ static int got_hook_cb(struct dl_phdr_info* info, size_t, void* data)
     return 1;
 }
 
+/*
+ * The M3 coprocessor writes acquisition results by DMA into a cached ION buffer, and libagps_hal
+ * calls mvmem_sync_range(fd, off, size, CPU_READ) before reading each result. This kernel's ION
+ * keeps a per-buffer state: CPU_READ only invalidates the cache while the buffer is not marked
+ * CPU_VALID, then marks it CPU_VALID. Nothing tells ION that the M3 wrote again (the L stack did not
+ * need to), so from the second result on the CPU read stale cache lines: every search came back with
+ * snr 0 and "ACQPOST: Some data lost". Report the device write first (DMA_WRITE clears CPU_VALID
+ * and invalidates the range), so each CPU_READ sees the M3's data.
+ */
+#define ION_BUFFER_NOTIFY_DMA_WRITE 2
+#define ION_BUFFER_NOTIFY_CPU_READ  4
+static int (*real_mvmem_sync_range)(int fd, int offset, int size, int note);
+
+/*
+ * The engine also reads parts of the buffer it never syncs (it skips the sync when a range wraps,
+ * "chain mem flush overbound"). A test kernel that invalidated the whole 16 MB buffer every 3 s made
+ * satellites appear (an uncached buffer instead made each search ~50x slower). So also invalidate
+ * the whole buffer, at most once a second.
+ */
+#define ACQ_BUF_SIZE (16 * 1024 * 1024)
+static int64_t last_full_sync_ns;
+
+static int64_t now_ns()
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
+
+static int dma_aware_mvmem_sync_range(int fd, int offset, int size, int note)
+{
+    if (note == ION_BUFFER_NOTIFY_CPU_READ) {
+        int64_t now = now_ns();
+        if (now - last_full_sync_ns > 1000000000LL) {
+            last_full_sync_ns = now;
+            real_mvmem_sync_range(fd, 0, ACQ_BUF_SIZE, ION_BUFFER_NOTIFY_DMA_WRITE);
+        } else {
+            real_mvmem_sync_range(fd, offset, size, ION_BUFFER_NOTIFY_DMA_WRITE);
+        }
+    }
+    return real_mvmem_sync_range(fd, offset, size, note);
+}
+
 static void hook_vendor_bugs()
 {
     struct got_hook h = { "libagps_hal.so", "postCorrIntCohAccS", (void*)safe_postCorrIntCohAccS, 0 };
     dl_iterate_phdr(got_hook_cb, &h);
     if (!h.done)
         ALOGE("postCorrIntCohAccS not hooked: GPS may crash system_server");
+
+    void* mvmem = dlopen("libmvmem.so", RTLD_NOW | RTLD_NOLOAD);
+    if (mvmem != NULL)
+        real_mvmem_sync_range = (int (*)(int, int, int, int))dlsym(mvmem, "mvmem_sync_range");
+    if (real_mvmem_sync_range == NULL) {
+        ALOGE("mvmem_sync_range not found: GPS results may be read from stale cache");
+        return;
+    }
+    struct got_hook m = { "libagps_hal.so", "mvmem_sync_range", (void*)dma_aware_mvmem_sync_range, 0 };
+    dl_iterate_phdr(got_hook_cb, &m);
+    if (!m.done)
+        ALOGE("mvmem_sync_range not hooked: GPS results may be read from stale cache");
+
 }
 
 const GpsInterface* gps_get_gps_interface(struct gps_device_t* dev)
