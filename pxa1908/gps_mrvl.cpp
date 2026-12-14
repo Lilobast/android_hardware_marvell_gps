@@ -18,6 +18,7 @@
 #include <hardware/gps.h>
 #include <utils/Log.h>
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <dlfcn.h>
@@ -176,8 +177,28 @@ static int dma_aware_mvmem_sync_range(int fd, int offset, int size, int note)
     return real_mvmem_sync_range(fd, offset, size, note);
 }
 
+/*
+ * Sys_Init opens <log dir>/agpsdatain.dat ("wb") and passes the FILE* to ftell without a NULL
+ * check. When the directory cannot be written (seen once on the first boot after a /data wipe)
+ * bionic aborts the GNSS service: "FORTIFY: ftello: null FILE*". Report an error instead; the
+ * caller then skips writing the header.
+ */
+static long safe_ftell(FILE* fp)
+{
+    if (fp == NULL) {
+        ALOGW("libagps_hal: ftell on a file that failed to open");
+        return -1;
+    }
+    return ftell(fp);
+}
+
 static void hook_vendor_bugs()
 {
+    struct got_hook f = { "libagps_hal.so", "ftell", (void*)safe_ftell, 0 };
+    dl_iterate_phdr(got_hook_cb, &f);
+    if (!f.done)
+        ALOGE("ftell not hooked: a missing GPS log file aborts the GNSS service");
+
     struct got_hook h = { "libagps_hal.so", "postCorrIntCohAccS", (void*)safe_postCorrIntCohAccS, 0 };
     dl_iterate_phdr(got_hook_cb, &h);
     if (!h.done)
