@@ -42,12 +42,112 @@ static GpsInterface* (*gps_get_hardware_interface)();
 static GpsInterface wrappedInterface;
 static GpsCallbacks legacyCallbacks;
 static int (*stock_init)(GpsCallbacks* callbacks);
+static gnss_sv_status_callback framework_gnss_sv_status_cb;
+static gps_sv_status_callback framework_sv_status_cb;
+
+/*
+ * libagps_hal reports satellites in Marvell's own variant of the L GpsSvStatus: each record is
+ * 24 bytes (AOSP's GpsSvInfo is 20) with a trailing "used in fix" word, and the masks follow 32
+ * such records (mrvlGpsHsmUpdateSvStatus builds 788 bytes). Read as the AOSP layout, every record
+ * after the first is shifted, so apps saw satellite numbers like 13107 or 26214 (halves of floats)
+ * and never a satellite with ephemeris or used in a fix. Convert it to GnssSvStatus.
+ * PRN numbering: GPS 1-32, GLONASS 65-88 (channel + 64), SBAS 33-51 (PRN - 87), QZSS 193-197.
+ */
+struct mrvl_sv_info {
+    int32_t size;       // 24
+    int32_t prn;
+    float snr;
+    float elevation;
+    float azimuth;
+    int32_t used;       // set for GLONASS/QZSS; GPS uses used_in_fix_mask
+};
+#define MRVL_MAX_SVS 32
+struct mrvl_sv_status {
+    int32_t size;       // 788
+    int32_t num_svs;
+    struct mrvl_sv_info sv_list[MRVL_MAX_SVS];
+    uint32_t ephemeris_mask;
+    uint32_t almanac_mask;
+    uint32_t used_in_fix_mask;
+};
+static_assert(sizeof(struct mrvl_sv_status) == 788, "Marvell GpsSvStatus layout");
+
+static void mrvl_sv_status_cb(GpsSvStatus* legacy)
+{
+    const struct mrvl_sv_status* in = (const struct mrvl_sv_status*)legacy;
+    if (in == NULL)
+        return;
+    if (in->size != (int32_t)sizeof(struct mrvl_sv_status) || framework_gnss_sv_status_cb == NULL) {
+        // Not the layout this was written for: pass it on untouched.
+        if (framework_sv_status_cb)
+            framework_sv_status_cb(legacy);
+        return;
+    }
+
+    GnssSvStatus out;
+    memset(&out, 0, sizeof(out));
+    out.size = sizeof(out);
+    int n = in->num_svs;
+    if (n < 0)
+        n = 0;
+    if (n > MRVL_MAX_SVS)
+        n = MRVL_MAX_SVS;
+    for (int i = 0; i < n; i++) {
+        const struct mrvl_sv_info* sv = &in->sv_list[i];
+        if (sv->size != (int32_t)sizeof(struct mrvl_sv_info) || sv->prn <= 0)
+            continue;
+        GnssSvInfo* o = &out.gnss_sv_list[out.num_svs];
+        o->size = sizeof(*o);
+        o->c_n0_dbhz = sv->snr;
+        o->elevation = sv->elevation;
+        o->azimuth = sv->azimuth;
+        o->flags = GNSS_SV_FLAGS_NONE;
+        int prn = sv->prn;
+        if (prn >= 1 && prn <= 32) {
+            uint32_t bit = 1u << (prn - 1);
+            o->svid = prn;
+            o->constellation = GNSS_CONSTELLATION_GPS;
+            if (in->ephemeris_mask & bit) o->flags |= GNSS_SV_FLAGS_HAS_EPHEMERIS_DATA;
+            if (in->almanac_mask & bit) o->flags |= GNSS_SV_FLAGS_HAS_ALMANAC_DATA;
+            if (in->used_in_fix_mask & bit) o->flags |= GNSS_SV_FLAGS_USED_IN_FIX;
+        } else {
+            if (prn >= 65 && prn <= 88) {
+                o->svid = prn - 64;
+                o->constellation = GNSS_CONSTELLATION_GLONASS;
+            } else if (prn >= 33 && prn <= 64) {
+                o->svid = prn + 87;
+                o->constellation = GNSS_CONSTELLATION_SBAS;
+            } else if (prn >= 193 && prn <= 200) {
+                o->svid = prn;
+                o->constellation = GNSS_CONSTELLATION_QZSS;
+            } else {
+                continue;
+            }
+            if (sv->used) o->flags |= GNSS_SV_FLAGS_USED_IN_FIX;
+        }
+        out.num_svs++;
+    }
+
+    static int64_t last_log;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    if (ts.tv_sec - last_log >= 30) {
+        last_log = ts.tv_sec;
+        ALOGI("sv status: %d of %d records, eph %08x alm %08x used %08x",
+              out.num_svs, in->num_svs, in->ephemeris_mask, in->almanac_mask, in->used_in_fix_mask);
+    }
+    framework_gnss_sv_status_cb(&out);
+}
 
 static int wrapper_init(GpsCallbacks* callbacks)
 {
     memset(&legacyCallbacks, 0, sizeof(legacyCallbacks));
     memcpy(&legacyCallbacks, callbacks, L_GPS_CALLBACKS_SIZE);
     legacyCallbacks.size = L_GPS_CALLBACKS_SIZE;
+    framework_sv_status_cb = callbacks->sv_status_cb;
+    framework_gnss_sv_status_cb = callbacks->size > (size_t)offsetof(GpsCallbacks, gnss_sv_status_cb)
+            ? callbacks->gnss_sv_status_cb : NULL;
+    legacyCallbacks.sv_status_cb = mrvl_sv_status_cb;
     int ret = stock_init(&legacyCallbacks);
     ALOGI("init with legacy GpsCallbacks (%zu bytes) -> %d", (size_t)L_GPS_CALLBACKS_SIZE, ret);
     return ret;
